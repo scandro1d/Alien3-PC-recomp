@@ -1,0 +1,58 @@
+# Immediate-operand overrides applied by tools/recomp.py.
+# Format: ADDRESS EXPRESSION   -> the instruction's #immediate becomes (original + EXPRESSION).
+# Banks $00-$7F and their $80-$FF mirrors both match.
+#
+# Level tile streaming (Alien 3 (USA)): the game keeps BG1/BG2 tile columns drawn 16-24 px
+# beyond each side of the 256-px view ($2C = BG1 camera X, $7A/$7C = left/right drawn column,
+# $30/$82/$84 the same for BG2). g_wsMargin (widescreen extension rounded up to 8 px, 0 when
+# widescreen is off) widens that band so the extra columns are always up to date.
+81EA46 g_wsMargin   # BG1 left:  draw another column while $7A + $10 >= camera
+81EA46 ! g_wsLevelHits++;   # BG streaming check: runs every frame while a level is on screen
+81EA68 g_wsMargin   # BG1 left:  forget a column once $7A + $18 < camera
+81EA84 g_wsMargin   # BG1 right: draw another column while $7C - $110 < camera
+81EAA9 g_wsMargin   # BG1 right: forget a column once $7C - $118 > camera
+81EB5A g_wsMargin   # BG2 left
+81EB7C g_wsMargin   # BG2 left
+81EB98 g_wsMargin   # BG2 right
+81EBBD g_wsMargin   # BG2 right
+# When the camera moves vertically, a new tile row is built from the left drawn column ($7A /
+# $82) for #$14 = 20 metatiles (320 px). With the band widened that no longer reaches the right
+# edge and the rest of the row keeps stale tiles from another row (scenery floating in the air,
+# foreground pieces in the wrong place). Build enough metatiles to cover the whole band, at
+# most 32 (the full 512-px tilemap ring).
+81F2FC (!g_wsMargin ? 0 : (2*g_wsMargin+15)/16+1 > 12 ? 12 : (2*g_wsMargin+15)/16+1)   # BG1 row width
+81F4C0 (!g_wsMargin ? 0 : (2*g_wsMargin+15)/16+1 > 12 ? 12 : (2*g_wsMargin+15)/16+1)   # BG2 row width
+
+# The entries below use g_wsObjMargin: the same margin without the 96-px cap that tile
+# streaming needs (equal to g_wsMargin at 16:10 and 16:9).
+#
+# Sprite drawing: objects are only written to the OAM buffer when their screen X ($B4) is in
+# -16..255 (ADC #$10 / CMP #$110). Widen that window by the widescreen margin on both sides.
+8186C5 g_wsObjMargin       # ADC #$0010: left bound
+8186C8 2*g_wsObjMargin     # CMP #$0110: window width
+
+# Object range checks (horizontal part only; the vertical checks are unchanged).
+# 80B6D1 / 80B73F: object is "near the screen" while its X is within -64..319 of the camera ($28).
+# Spawn points and many enemies only run (or stay alive) inside that band.
+80B6D9 g_wsObjMargin       # ADC #$0040: left bound
+80B6DC 2*g_wsObjMargin     # CMP #$0180: band width
+80B747 g_wsObjMargin       # same check, second copy
+80B74A 2*g_wsObjMargin
+# 80B70C: object is "on screen" while X - camera is 0..255; objects outside are deleted
+# (called from 80AD3C / 80AE25 / 80B38B). There is no ADC to bump, so shift A first
+# ("!" lines are C statements run before the instruction) and widen the compare.
+80B713 ! C->a = (uint16_t)(C->a + g_wsObjMargin);
+80B713 2*g_wsObjMargin     # CMP #$0100: on-screen width
+
+# Sprite pieces: the two OAM writers at 81BF03 and 81BFD9 skip a piece unless its screen X
+# is in -16..255 (they already set the OAM X high bit for anything outside 0..255).
+81BF12 g_wsObjMargin       # ADC #$0010: left bound
+81BF15 2*g_wsObjMargin     # CMP #$0110: window width
+81BFF0 g_wsObjMargin
+81BFF3 2*g_wsObjMargin
+
+# Player-attached pieces (8186B4, OAM entries 120-127): the routine stores only the low 8 bits
+# of X and 818590 clears every X high bit, so with the widened window above a piece just past
+# either edge would wrap into the playfield. Set the entry's X high bit from bit 8 of the
+# screen X ($B4) before the store. X = 4 * piece index, entries 120+ use $0B9E/$0B9F.
+818700 ! if (g_wsObjMargin) { uint8_t* hb = &g_wram[0x0B9E + (C->x >> 4)]; uint8_t bit = 1 << (((C->x >> 2) & 3) * 2); if (g_wram[0x00B5] & 1) *hb |= bit; else *hb &= ~bit; }

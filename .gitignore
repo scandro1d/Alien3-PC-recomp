@@ -1,0 +1,16 @@
+# ROM-derived output: never commit or share
+gen/
+build/
+*.sfc
+*.smc
+rom_path.txt
+# runtime files
+alien3.ini
+alien3.state
+entries_found.txt
+shader_errors.txt
+screenshots/
+# release staging / zips
+release/
+builder/Builder.exe
+builder_log.txt
