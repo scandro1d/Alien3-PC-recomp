@@ -47,6 +47,8 @@ typedef struct DspChannel {
 
 struct Dsp {
   Apu* apu;
+  bool noEcho; // false by default
+  uint8_t voiceMask; // voices heard, one bit per voice; 0xff by default
   // mirror ram
   uint8_t ram[0x80];
   // 8 channels

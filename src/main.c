@@ -18,6 +18,7 @@
 #include "snes/apu.h"
 #include "snes/spc.h"
 #include "snes/dsp.h"
+#include "snes/statehandler.h"
 
 static const double kFrameRate = 60.0988;  // NTSC SNES
 static char s_base[1024];
@@ -214,7 +215,231 @@ static int display_refresh(void) {
 static int16_t s_samples[2048 * 2];
 static int s_lastExt, s_lastH = 224;
 
+// ---------------------------------------------------------------- menu sound effects
+// The menu pauses the game, so its sounds come from two scratch copies of the sound chip, both
+// started from a snapshot taken when the menu opened. One of them also gets the game's own
+// sound command (as 1F8008 sends it); the difference of their outputs is the sound effect alone,
+// because the paused music plays identically in both and cancels out. Nothing changes in the
+// game's real sound chip. Each sound is rendered once per menu opening.
+#define SFX_FRAMES 40  // longest sound kept: 40 frames of 800 samples (0.67 s at 48 kHz)
+static uint8_t* s_apuSnap;
+static int s_apuSnapSize, s_apuSnapGen = -1;
+static Apu* s_sfxApu[2];
+static int16_t* s_sfxCache[256];
+static int s_sfxLen[256];  // in stereo sample pairs
+
+static void sfx_join(void);
+
+static void sfx_take_snapshot(void) {
+  sfx_join();  // a background render may still be using the cache
+  StateHandler* sh = sh_init(true, NULL, 0);
+  apu_handleState(g_snes->apu, sh);
+  free(s_apuSnap);
+  s_apuSnap = malloc(sh->offset);
+  memcpy(s_apuSnap, sh->data, sh->offset);
+  s_apuSnapSize = sh->offset;
+  sh_free(sh);
+  for (int i = 0; i < 256; i++) { free(s_sfxCache[i]); s_sfxCache[i] = NULL; s_sfxLen[i] = 0; }
+}
+
+// loads the sound-chip snapshot taken when the menu opened into a scratch APU
+static void sfx_load(Apu* a) {
+  StateHandler* sh = sh_init(false, s_apuSnap, s_apuSnapSize);
+  apu_handleState(a, sh);
+  sh_free(sh);
+}
+
+// sends one sound-driver command the way the game's JSL 1F8008 does: the command in port 0
+// and the next non-zero counter in port 3
+static void sfx_command(Apu* a, uint8_t cmd) {
+  uint8_t counter = (uint8_t)(a->outPorts[3] + 1);
+  if (!counter) counter = 1;
+  a->inPorts[0] = cmd;
+  a->inPorts[3] = counter;
+}
+
+// voices whose DSP registers (volume, pitch, sample, envelope) differ between the two scratch
+// APUs. The DSP's internal states are not compared: handling a command delays the music driver
+// by a few cycles, which can shift a music note by one DSP sample in that copy.
+static uint8_t sfx_voice_diff(const Dsp* a, const Dsp* b) {
+  uint8_t m = 0;
+  for (int ch = 0; ch < 8; ch++)
+    if (memcmp(&a->ram[ch << 4], &b->ram[ch << 4], 8)) m |= 1 << ch;
+  return m;
+}
+
+// renders one sound effect without the music playing around it. Two scratch copies of the
+// sound chip start from the snapshot taken when the menu opened; only one gets the effect
+// command. The voices the driver then sets up differently are the ones the effect took over, so the
+// effect is rendered again with only those voices heard (frame by frame) and no echo.
+static int sfx_render(int id, const int16_t** out) {
+  id &= 0xff;
+  if (!s_sfxCache[id]) {
+    static int16_t scratch[800 * 2];
+    uint8_t mask[SFX_FRAMES];
+    for (int k = 0; k < 2; k++)
+      if (!s_sfxApu[k]) s_sfxApu[k] = apu_init(g_snes);
+    Apu* a = s_sfxApu[0];
+    Apu* b = s_sfxApu[1];
+    sfx_load(a);
+    sfx_load(b);
+    sfx_command(a, (uint8_t)id);
+    for (int f = 0; f < SFX_FRAMES; f++) {
+      mask[f] = sfx_voice_diff(a->dsp, b->dsp);
+      apu_runCycles(a, 534 * 32);
+      apu_runCycles(b, 534 * 32);
+      dsp_getSamples(a->dsp, scratch, 800);
+      dsp_getSamples(b->dsp, scratch, 800);
+      mask[f] |= sfx_voice_diff(a->dsp, b->dsp);
+    }
+    sfx_load(a);
+    sfx_command(a, (uint8_t)id);
+    a->dsp->noEcho = true;
+    int16_t* buf = calloc(SFX_FRAMES * 800 * 2, sizeof(int16_t));
+    int last = 0;
+    for (int f = 0; f < SFX_FRAMES; f++) {
+      a->dsp->voiceMask = mask[f];
+      apu_runCycles(a, 534 * 32);
+      dsp_getSamples(a->dsp, buf + f * 1600, 800);
+      for (int i = 0; i < 1600; i++) {
+        int v = buf[f * 1600 + i];
+        if (v > 24 || v < -24) last = f * 1600 + i + 1;
+      }
+    }
+    a->dsp->voiceMask = 0xff;
+    a->dsp->noEcho = false;
+    int n = (last + 1) / 2;
+    // a sound cut at the end of the window fades out over 10 ms instead of clicking
+    if (n > SFX_FRAMES * 800 - 480)
+      for (int i = 0; i < 480; i++) {
+        int j = n - 480 + i;
+        buf[j * 2] = (int16_t)(buf[j * 2] * (480 - i) / 480);
+        buf[j * 2 + 1] = (int16_t)(buf[j * 2 + 1] * (480 - i) / 480);
+      }
+    s_sfxCache[id] = buf;
+    s_sfxLen[id] = n;
+  }
+  *out = s_sfxCache[id];
+  return s_sfxLen[id];
+}
+
+static FILE* s_menuSndLog;  // test mode (--menu): logs each menu sound
+
+// Menu sounds are rendered once and kept: isolated from the music (one voice, no echo) the
+// effect sounds the same whenever it is rendered. It can only be rendered once the game's sound
+// driver is running (not during the intro logos or a music upload), so while the game runs it
+// is tried in the background every two seconds until it succeeds; the menu then has it ready.
+static int16_t* s_menuSnd[256];
+static int s_menuSndLen[256];
+static SDL_Thread* s_sfxThread;
+static SDL_atomic_t s_sfxDone;
+
+static int sfx_thread(void* unused) {
+  (void)unused;
+  const int16_t* d;
+  sfx_render(MENU_SND_MOVE, &d);
+  SDL_AtomicSet(&s_sfxDone, 1);
+  return 0;
+}
+
+// moves a successful render out of the per-snapshot cache into the permanent one
+static void sfx_keep(int id) {
+  if (!s_menuSnd[id] && s_sfxLen[id] > 0) {
+    s_menuSnd[id] = s_sfxCache[id];
+    s_menuSndLen[id] = s_sfxLen[id];
+    s_sfxCache[id] = NULL;
+    s_sfxLen[id] = 0;
+  }
+}
+
+// the rendered menu sound is kept in menusound.bin next to the exe, so later starts have it
+// before the game's sound driver is running (during the intro logos)
+static const char kSndMagic[8] = "A3SND01";
+
+static void sfx_save(int id) {
+  char p[1100];
+  path_join(p, sizeof(p), "menusound.bin");
+  FILE* f = fopen(p, "wb");
+  if (!f) return;
+  int32_t n = s_menuSndLen[id];
+  fwrite(kSndMagic, 1, 8, f);
+  fwrite(&n, 4, 1, f);
+  fwrite(s_menuSnd[id], 4, (size_t)n, f);
+  fclose(f);
+}
+
+static void sfx_load_saved(void) {
+  char p[1100], magic[8];
+  path_join(p, sizeof(p), "menusound.bin");
+  FILE* f = fopen(p, "rb");
+  if (!f) return;
+  int32_t n = 0;
+  if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, kSndMagic, 8) && fread(&n, 4, 1, f) == 1 &&
+      n > 0 && n <= SFX_FRAMES * 800) {
+    int16_t* d = malloc((size_t)n * 4);
+    if (fread(d, 4, (size_t)n, f) == (size_t)n) {
+      s_menuSnd[MENU_SND_MOVE] = d;
+      s_menuSndLen[MENU_SND_MOVE] = n;
+    } else free(d);
+  }
+  fclose(f);
+}
+
+static void sfx_join(void) {
+  if (!s_sfxThread) return;
+  SDL_WaitThread(s_sfxThread, NULL);
+  s_sfxThread = NULL;
+  sfx_keep(MENU_SND_MOVE);
+  if (s_menuSnd[MENU_SND_MOVE]) sfx_save(MENU_SND_MOVE);
+}
+
+// called once per game frame on the main thread
+static void sfx_prepare(void) {
+  static int tick;
+  if (s_menuSnd[MENU_SND_MOVE]) return;
+  if (s_sfxThread) {
+    if (SDL_AtomicGet(&s_sfxDone)) sfx_join();
+    return;
+  }
+  if (++tick % 120) return;
+  sfx_take_snapshot();  // the snapshot is copied here, so the thread never touches the live APU
+  SDL_AtomicSet(&s_sfxDone, 0);
+  s_sfxThread = SDL_CreateThread(sfx_thread, "menu sound", NULL);
+}
+
+static void menu_sound(int id) {
+  id &= 0xff;
+  if ((!s_audio && !s_menuSndLog) || !g_set.audio) return;
+  if (!s_menuSnd[id]) {
+    sfx_join();
+    if (!s_menuSnd[id] && s_apuSnapGen != menu_open_count()) {
+      // not prepared yet: try from the sound chip as it is now (once per menu opening)
+      sfx_take_snapshot();
+      s_apuSnapGen = menu_open_count();
+      const int16_t* d;
+      sfx_render(id, &d);
+      sfx_keep(id);
+      if (s_menuSnd[id] && id == MENU_SND_MOVE) sfx_save(id);
+    }
+  }
+  int n = s_menuSndLen[id];
+  if (s_menuSndLog) fprintf(s_menuSndLog, "menu sound %02X: %.2f s\n", id, n / 48000.0);
+  if (n <= 0 || !s_audio) return;
+  const int16_t* d = s_menuSnd[id];
+  static int16_t tmp[SFX_FRAMES * 800 * 2];
+  for (int i = 0; i < n * 2; i++) tmp[i] = (int16_t)(d[i] * g_set.volume / 100);
+  SDL_ClearQueuedAudio(s_audio);  // a new sound replaces the one still playing
+  SDL_QueueAudio(s_audio, tmp, n * 4);
+}
+
 static void run_game_frame(bool withAudio) {
+  // leftover menu sound would delay the game's audio by its length: drop it on resume
+  static int seenOpen;
+  if (seenOpen != menu_open_count() && !menu_is_open()) {
+    seenOpen = menu_open_count();
+    if (s_audio) SDL_ClearQueuedAudio(s_audio);
+  }
+  sfx_prepare();
   apply_enhancements();
   uint16_t btn = menu_is_open() ? 0 : pad_snes_buttons();
   for (int b = 0; b < SNES_BUTTONS; b++) snes_setButtonState(g_snes, 1, b, (btn >> b) & 1);
@@ -252,6 +477,12 @@ static void del_hook(void) {
   int ox = (int16_t)(g_wram[0x1614 + x] | g_wram[0x1615 + x] << 8), oy = (int16_t)(g_wram[0x1616 + x] | g_wram[0x1617 + x] << 8);
   int cx = (int16_t)(g_wram[0x28] | g_wram[0x29] << 8), cy = (int16_t)(g_wram[0x2a] | g_wram[0x2b] << 8);
   fprintf(s_delLog, "%d %04X type=%04X sx=%d sy=%d\n", s_traceFrame, x, g_wram[0x1612 + x] | g_wram[0x1613 + x] << 8, ox - cx, oy - cy);
+}
+// --watchsfx: log every sound command the game sends (1F8008 -> 1F815C, A = sound id)
+static FILE* s_sfxLog;
+static void sfx_hook(void) {
+  if (((g_cpu->k & 0x7f) << 16 | g_cpu->pc) == 0x1F815C && s_sfxLog)
+    fprintf(s_sfxLog, "%d sfx=%02X\n", s_traceFrame, g_cpu->a & 0xff);
 }
 // --watchobj: every frame, list game objects (slots $0000-$07D0, 0x50 apart, type at $1612,X)
 // that sit in the widescreen side areas and count the OAM sprites drawn near each one.
@@ -302,7 +533,8 @@ static void trace_hook(uint32_t adr, uint8_t val) {
 
 static int run_test(int argc, char** argv) {
   int frames = 600, ws = -1;
-  bool watchdel = false, watchobj = false;
+  bool watchdel = false, watchobj = false, watchsfx = false;
+  int sfxWav = -1;
   FILE* wav = NULL;
   long wavSamples = 0;
   FILE* objLog = NULL;
@@ -327,6 +559,8 @@ static int run_test(int argc, char** argv) {
     else if (!strcmp(a, "--nostreammargin")) s_testNoStreamMargin = true;
     else if (!strcmp(a, "--defaults")) { char rp[sizeof(g_set.romPath)]; memcpy(rp, g_set.romPath, sizeof(rp)); settings_defaults(&g_set); memcpy(g_set.romPath, rp, sizeof(rp)); }
     else if (!strcmp(a, "--watchdel")) watchdel = true;
+    else if (!strcmp(a, "--watchsfx")) watchsfx = true;
+    else if (!strncmp(a, "--sfxwav=", 9)) sfxWav = !strcmp(a + 9, "all") ? 0x100 : (int)strtol(a + 9, NULL, 16);
     else if (!strcmp(a, "--watchobj")) watchobj = true;
     else if (!strncmp(a, "--fastmusic=", 12)) g_set.fastMusicLoad = atoi(a + 12);
     else if (!strcmp(a, "--wav")) wav = (FILE*)1;  // opened below, once --out is known
@@ -362,6 +596,12 @@ static int run_test(int argc, char** argv) {
     s_delLog = fopen(dp, "w");
     g_rtStepHook = del_hook;
   }
+  if (watchsfx) {
+    char sp[1200];
+    snprintf(sp, sizeof(sp), "%s_sfx.txt", out);
+    s_sfxLog = fopen(sp, "w");
+    g_rtStepHook = sfx_hook;
+  }
   g_videoHeadless = true;
   char logp[1200];
   snprintf(logp, sizeof(logp), "%s_log.txt", out);
@@ -391,6 +631,7 @@ static int run_test(int argc, char** argv) {
       if (*e != ',') break;
       q = e + 1;
     }
+    sfx_prepare();
     apply_enhancements();
     s_traceFrame = f;
     rt_run_frame();
@@ -429,7 +670,10 @@ static int run_test(int argc, char** argv) {
       // raw VRAM + CGRAM for offline layer inspection
       snprintf(p2, sizeof(p2), "%s_%04d.vram", out, f);
       FILE* vf = fopen(p2, "wb");
-      if (vf) { fwrite(g_snes->ppu->vram, 2, 0x8000, vf); fwrite(g_snes->ppu->cgram, 2, 0x100, vf); fwrite(g_snes->apu->ram, 1, 0x10000, vf); fclose(vf); }
+      if (vf) { fwrite(g_snes->ppu->vram, 2, 0x8000, vf); fwrite(g_snes->ppu->cgram, 2, 0x100, vf); fwrite(g_snes->apu->ram, 1, 0x10000, vf);
+                fwrite(g_snes->ppu->oam, 2, 0x100, vf); fwrite(g_snes->ppu->highOam, 1, 0x20, vf);
+                uint16_t oa[3] = {g_snes->ppu->objTileAdr1, g_snes->ppu->objTileAdr2, g_snes->ppu->objSize};
+                fwrite(oa, 2, 3, vf); fclose(vf); }
       // sprites in the widescreen extension (OAM X is 9 bits; Y 224+ is hidden)
       int inLeft = 0, inRight = 0, onScreen = 0;
       for (int sp = 0; sp < 128; sp++) {
@@ -466,8 +710,9 @@ static int run_test(int argc, char** argv) {
                   pp->windowLayer[l].window2inversed, pp->windowLayer[l].maskLogic);
         fprintf(log, "  levelAge=%d inLevel=%d\n", g_wsLevelAge, g_ppuEnh.inLevel);
         for (int l = 0; l < 4; l++)
-          fprintf(log, "  bg%d hs=%d vs=%d wide=%d high=%d\n", l, pp->bgLayer[l].hScroll, pp->bgLayer[l].vScroll,
-                  pp->bgLayer[l].tilemapWider, pp->bgLayer[l].tilemapHigher);
+          fprintf(log, "  bg%d hs=%d vs=%d wide=%d high=%d map=%04X chr=%04X big=%d\n", l, pp->bgLayer[l].hScroll,
+                  pp->bgLayer[l].vScroll, pp->bgLayer[l].tilemapWider, pp->bgLayer[l].tilemapHigher,
+                  pp->bgLayer[l].tilemapAdr, pp->bgLayer[l].tileAdr, pp->bgLayer[l].bigTiles);
       }
       if (log) fprintf(log, "frame %d: pc=%02X:%04X mode=%d blocks=%u interp=%u totalBlocks=%llu totalInterp=%llu new=%d\n", f,
                        g_cpu->k, g_cpu->pc, g_snes->ppu->mode, g_rtStats.frameBlocks, g_rtStats.frameInterp,
@@ -505,6 +750,7 @@ static int run_test(int argc, char** argv) {
   // buttons), save the menu canvas after each step and log the resulting action
   for (int i = 1; i < argc; i++) {
     if (strncmp(argv[i], "--menu=", 7)) continue;
+    s_menuSndLog = log;
     menu_open();
     const char* p = argv[i] + 7;
     for (int step = 0;; step++) {
@@ -541,6 +787,38 @@ static int run_test(int argc, char** argv) {
       fprintf(log, "objects in side areas: %ld object-frames, %ld with no sprite drawn, %ld frames hit the line limit, %ld wrapped player pieces\n",
               objStats[0], objStats[1], objStats[2], objStats[3]);
       fclose(objLog);
+    }
+    if (sfxWav == 0x100) {
+      // --sfxwav=all: list every command id that makes a sound from this state
+      sfx_take_snapshot();
+      for (int id = 1; id < 256; id++) {
+        const int16_t* d;
+        int n = sfx_render(id, &d), peak = 0;
+        for (int i = 0; i < n * 2; i++) peak = abs(d[i]) > peak ? abs(d[i]) : peak;
+        if (n) fprintf(log, "sfx %02X: %.2f s peak %d\n", id, n / 48000.0, peak);
+      }
+    } else if (sfxWav >= 0) {
+      // --sfxwav=ID: render a menu sound from the state reached at the end of the run
+      Uint64 s0 = SDL_GetPerformanceCounter();
+      sfx_take_snapshot();
+      const int16_t* d;
+      int n = sfx_render(sfxWav, &d);
+      double ms = (double)(SDL_GetPerformanceCounter() - s0) * 1000.0 / SDL_GetPerformanceFrequency();
+      int peak = 0;
+      for (int i = 0; i < n * 2; i++) peak = abs(d[i]) > peak ? abs(d[i]) : peak;
+      fprintf(log, "sfx %02X: %d samples (%.2f s) peak %d, rendered in %.1f ms\n", sfxWav, n, n / 48000.0, peak, ms);
+      char sp[1200];
+      snprintf(sp, sizeof(sp), "%s_sfx%02X.wav", out, sfxWav);
+      FILE* sf = fopen(sp, "wb");
+      if (sf) {
+        uint32_t data = (uint32_t)n * 4, riff = data + 36, sr = 48000, br = 48000 * 4, fmt = 16;
+        uint16_t pcm = 1, ch = 2, ba = 4, bits = 16;
+        fwrite("RIFF", 1, 4, sf); fwrite(&riff, 4, 1, sf); fwrite("WAVEfmt ", 1, 8, sf); fwrite(&fmt, 4, 1, sf);
+        fwrite(&pcm, 2, 1, sf); fwrite(&ch, 2, 1, sf); fwrite(&sr, 4, 1, sf); fwrite(&br, 4, 1, sf);
+        fwrite(&ba, 2, 1, sf); fwrite(&bits, 2, 1, sf); fwrite("data", 1, 4, sf); fwrite(&data, 4, 1, sf);
+        fwrite(d, 4, n, sf);
+        fclose(sf);
+      }
     }
     fprintf(log, "%d frames in %.2fs (%.0f fps)\n", frames, secs, frames / secs);
     fclose(log);
@@ -582,8 +860,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   rt_set_entries_path(entriesPath);
+  menu_set_rom_font(g_rom, g_rom_mask + 1);
+  g_menuSound = menu_sound;
   for (int i = 1; i < argc; i++)
     if (!strcmp(argv[i], "--test")) return run_test(argc, argv);
+  sfx_load_saved();
 
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);

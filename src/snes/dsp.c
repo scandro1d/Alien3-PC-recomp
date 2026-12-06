@@ -69,6 +69,8 @@ static void dsp_handleNoise(Dsp* dsp);
 Dsp* dsp_init(Apu* apu) {
   Dsp* dsp = malloc(sizeof(Dsp));
   dsp->apu = apu;
+  dsp->noEcho = false;
+  dsp->voiceMask = 0xff;
   return dsp;
 }
 
@@ -241,6 +243,7 @@ static void dsp_handleEcho(Dsp* dsp) {
   sumL = clamp16(sumL) & ~1;
   sumR = clamp16(sumR) & ~1;
   // apply master volume and modify output with sum
+  if(dsp->noEcho) sumL = sumR = 0;
   dsp->sampleOutL = clamp16(((dsp->sampleOutL * dsp->masterVolumeL) >> 7) + ((sumL * dsp->echoVolumeL) >> 7));
   dsp->sampleOutR = clamp16(((dsp->sampleOutR * dsp->masterVolumeR) >> 7) + ((sumR * dsp->echoVolumeR) >> 7));
   // get echo value
@@ -343,6 +346,7 @@ static void dsp_cycleChannel(Dsp* dsp, int ch) {
   dsp->ram[(ch << 4) | 8] = dsp->channel[ch].gain >> 4;
   dsp->ram[(ch << 4) | 9] = sample >> 8;
   dsp->channel[ch].sampleOut = sample;
+  if(!(dsp->voiceMask & (1 << ch))) return;
   dsp->sampleOutL = clamp16(dsp->sampleOutL + ((sample * dsp->channel[ch].volumeL) >> 7));
   dsp->sampleOutR = clamp16(dsp->sampleOutR + ((sample * dsp->channel[ch].volumeR) >> 7));
   if(dsp->channel[ch].echoEnable) {

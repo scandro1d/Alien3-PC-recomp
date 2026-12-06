@@ -161,3 +161,21 @@ patch('snes.c', [
     ('// debugging\n\nvoid snes_runCpuCycle',
      'void snes_catchupApuNow(Snes* snes) {\n  snes_catchupApu(snes);\n}\n\n// debugging\n\nvoid snes_runCpuCycle'),
 ])
+# noEcho / voiceMask: leave the echo unit / some voices out of the mix. Used by the menu-sound
+# renderer to play one sound effect without the music around it; neither is part of the state
+patch('dsp.h', [
+    ('struct Dsp {\n  Apu* apu;\n',
+     'struct Dsp {\n  Apu* apu;\n  bool noEcho; // false by default\n'
+     '  uint8_t voiceMask; // voices heard, one bit per voice; 0xff by default\n'),
+])
+patch('dsp.c', [
+    ('  dsp->apu = apu;\n  return dsp;\n',
+     '  dsp->apu = apu;\n  dsp->noEcho = false;\n  dsp->voiceMask = 0xff;\n  return dsp;\n'),
+    ('  dsp->channel[ch].sampleOut = sample;\n  dsp->sampleOutL =',
+     '  dsp->channel[ch].sampleOut = sample;\n  if(!(dsp->voiceMask & (1 << ch))) return;\n  dsp->sampleOutL ='),
+    ('  dsp->sampleOutL = clamp16(((dsp->sampleOutL * dsp->masterVolumeL) >> 7) + ((sumL * dsp->echoVolumeL) >> 7));\n'
+     '  dsp->sampleOutR = clamp16(((dsp->sampleOutR * dsp->masterVolumeR) >> 7) + ((sumR * dsp->echoVolumeR) >> 7));\n',
+     '  if(dsp->noEcho) sumL = sumR = 0;\n'
+     '  dsp->sampleOutL = clamp16(((dsp->sampleOutL * dsp->masterVolumeL) >> 7) + ((sumL * dsp->echoVolumeL) >> 7));\n'
+     '  dsp->sampleOutR = clamp16(((dsp->sampleOutR * dsp->masterVolumeR) >> 7) + ((sumR * dsp->echoVolumeR) >> 7));\n'),
+])

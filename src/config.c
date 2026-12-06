@@ -18,18 +18,19 @@ void settings_defaults(Settings* s) {
   s->vsync = 1;
   s->syncMode = SYNC_AUTO;
   s->aspect = ASPECT_4_3;
-  s->widescreen = WS_OFF;
+  s->fullscreen = 1;
+  s->widescreen = WS_16_9;
   // Alien 3 draws its darkness/lighting overlay on BG3, so every layer is extended by default
   s->wsBg[0] = s->wsBg[1] = s->wsBg[2] = s->wsBg[3] = 1;
   s->wsObj = 1;
   s->border = 1;
   s->filter = FILTER_SHARP;
-  s->shader = SH_CRT_APERTURE;
+  s->shader = SH_CLEAN;  // no CRT effect by default (the CRT settings below apply once one is picked)
   s->scanlines = 55;
   s->mask = 35;
   s->curvature = 0;
   s->bloom = 25;
-  s->vignette = 15;
+  s->vignette = 0;
   s->brightness = 100;
   s->contrast = 100;
   s->saturation = 100;

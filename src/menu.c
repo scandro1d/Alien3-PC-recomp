@@ -36,28 +36,72 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
   }
 }
 
+// The game's own 8x8 menu font, read from the ROM at start (menu_set_rom_font): 2-bit pixels,
+// 1 = letter, 2 = dark edge, 3 = highlight. Characters the game has no glyph for use kFont.
+#define ROM_FONT_OFS 0x2F020  // ROM file offset of tile $300 (tile $300 + ASCII code = glyph)
+static uint8_t s_romGlyph[64][8][8];
+static bool s_hasRomGlyph[64];
+
+void menu_set_rom_font(const uint8_t* rom, uint32_t size) {
+  memset(s_hasRomGlyph, 0, sizeof(s_hasRomGlyph));
+  if (!rom || size < ROM_FONT_OFS + 0x60 * 32) return;
+  for (int ch = 0x20; ch < 0x60; ch++) {
+    const uint8_t* t = rom + ROM_FONT_OFS + ch * 32;
+    bool any = false;
+    for (int y = 0; y < 8; y++)
+      for (int x = 0; x < 8; x++) {
+        int v = ((t[y * 2] >> (7 - x)) & 1) | (((t[y * 2 + 1] >> (7 - x)) & 1) << 1);
+        s_romGlyph[ch - 0x20][y][x] = (uint8_t)v;
+        any |= v != 0;
+      }
+    // '&', '@' and '[' .. '_' hold other graphics in the game's character set
+    s_hasRomGlyph[ch - 0x20] = any && ch != '&' && ch != '@' && ch < 0x5B;
+  }
+  // sanity check: a different ROM (or offset) would not have these shapes where expected
+  if (!s_hasRomGlyph['A' - 0x20] || !s_hasRomGlyph['0' - 0x20] || s_romGlyph[0][3][3])
+    memset(s_hasRomGlyph, 0, sizeof(s_hasRomGlyph));
+}
+
+static inline void put(int px, int py, uint32_t c) {
+  if (px >= 0 && px < CW && py >= 0 && py < CH) s_canvas[py * CW + px] = c;
+}
+static uint32_t shade(uint32_t c, int num, int den, int add) {
+  int r = (int)(c & 255) * num / den + add, g = (int)((c >> 8) & 255) * num / den + add, b = (int)((c >> 16) & 255) * num / den + add;
+  return rgba(r > 255 ? 255 : r, g > 255 ? 255 : g, b > 255 ? 255 : b, (int)(c >> 24));
+}
+
 static int text(int x, int y, uint32_t c, const char* s) {
+  uint32_t edge = shade(c, 1, 3, 0), hi = shade(c, 1, 2, 128);
   for (; *s; s++) {
     int ch = toupper((unsigned char)*s);
     if (ch < 32 || ch > 95) ch = '?';
-    const uint8_t* g = kFont[ch - 32];
-    for (int r = 0; r < 7; r++)
-      for (int b = 0; b < 5; b++)
-        if (g[r] & (16 >> b)) {
-          int px = x + b, py = y + r;
-          if (px >= 0 && px < CW && py >= 0 && py < CH) {
-            s_canvas[py * CW + px] = c;
-            if (py + 1 < CH && px + 1 < CW) {
-              uint32_t* sh = &s_canvas[(py + 1) * CW + px + 1];
-              if ((*sh >> 24) < 200) *sh = rgba(0, 0, 0, 220);
-            }
-          }
+    if (s_hasRomGlyph[ch - 32]) {
+      for (int r = 0; r < 8; r++)
+        for (int b = 0; b < 8; b++) {
+          int v = s_romGlyph[ch - 32][r][b];
+          if (v) put(x + b, y + r, v == 1 ? c : v == 2 ? edge : hi);
         }
-    x += 6;
+    } else if (ch != ' ') {
+      const uint8_t* g = kFont[ch - 32];
+      for (int r = 0; r < 7; r++)
+        for (int b = 0; b < 5; b++)
+          if (g[r] & (16 >> b)) {
+            put(x + 1 + b, y + r, c);
+            int sx = x + 2 + b, sy = y + r + 1;
+            if (sx < CW && sy < CH && (s_canvas[sy * CW + sx] >> 24) < 200) s_canvas[sy * CW + sx] = rgba(0, 0, 0, 220);
+          }
+    }
+    x += 8;
   }
   return x;
 }
-static int text_w(const char* s) { return (int)strlen(s) * 6; }
+static int text_w(const char* s) { return (int)strlen(s) * 8; }
+
+// menu sounds: played by main.c with the game's own sound driver
+void (*g_menuSound)(int id);
+static int s_openCount;
+int menu_open_count(void) { return s_openCount; }
+static void sound(int id) { if (g_menuSound) g_menuSound(id); }
 
 // ------------------------------------------------------------------ menu model
 enum { IT_PAGE, IT_CHOICE, IT_INT, IT_BOOL, IT_ACTION, IT_CONFIRM, IT_KEY, IT_KEY2, IT_PAD, IT_HOTKEY, IT_BACK };
@@ -192,7 +236,7 @@ bool menu_is_open(void) { return s_open; }
 bool menu_is_menu_key(SDL_Scancode sc) {
   return sc == SDL_SCANCODE_F2 || sc == SDL_SCANCODE_ESCAPE || (g_set.hotkey[HK_MENU] >= 0 && sc == g_set.hotkey[HK_MENU]);
 }
-void menu_open(void) { build(); s_open = true; s_page = P_MAIN; s_depth = 0; s_capture = 0; }
+void menu_open(void) { build(); s_open = true; s_page = P_MAIN; s_depth = 0; s_capture = 0; s_openCount++; }
 void menu_toast(const char* fmt, ...);
 void menu_close(void) {
   s_open = false; s_capture = 0; s_action = MA_CLOSED;
@@ -252,19 +296,29 @@ static void nav(int dy, int dx, bool ok, bool back, bool del) {
   int n = s_count[s_page];
   int* sel = &s_sel[s_page];
   Item* it = &s_items[s_page][*sel];
-  if (dy) *sel = (*sel + dy + n) % n;
+  if (dy) { *sel = (*sel + dy + n) % n; sound(MENU_SND_MOVE); }
   if (dx) {
-    if (it->type == IT_KEY && dx > 0) { s_capture = IT_KEY; s_captureSecond = 1; }
-    else change(it, dx);
+    if (it->type == IT_KEY && dx > 0) { s_capture = IT_KEY; s_captureSecond = 1; sound(MENU_SND_SELECT); }
+    else if (it->val) {
+      int before = *it->val;
+      change(it, dx);
+      if (*it->val != before) sound(MENU_SND_MOVE);
+    }
   }
   if (del && it->val && (it->type == IT_KEY || it->type == IT_PAD || it->type == IT_HOTKEY)) {
     *it->val = -1;
     if (it->type == IT_KEY) g_set.key2[it->arg] = -1;
+    sound(MENU_SND_MOVE);
   }
-  if (ok) activate(it);
+  if (ok) {
+    // closing the menu stays silent: the game's own sound takes over at once
+    bool closes = it->type == IT_ACTION && it->arg != MA_QUIT;
+    if (!closes) sound(it->type == IT_BOOL || it->type == IT_CHOICE ? MENU_SND_MOVE : MENU_SND_SELECT);
+    activate(it);
+  }
   if (back) {
     if (s_page == P_MAIN) menu_close();
-    else s_page = s_depth ? s_stack[--s_depth] : P_MAIN;
+    else { s_page = s_depth ? s_stack[--s_depth] : P_MAIN; sound(MENU_SND_MOVE); }
   }
 }
 
@@ -347,7 +401,7 @@ const uint32_t* menu_render(int* w, int* h) {
   if (s_open) {
     const uint32_t panel = rgba(8, 10, 12, 215), hi = rgba(40, 120, 70, 235);
     const uint32_t white = rgba(230, 235, 230, 255), dim = rgba(140, 150, 140, 255), accent = rgba(120, 230, 140, 255);
-    int px = 60, py = 22, pw = CW - 120, ph = CH - 44;
+    int px = 16, py = 22, pw = CW - 32, ph = CH - 44;
     fill(px, py, pw, ph, panel);
     fill(px, py, pw, 1, accent);
     fill(px, py + ph - 1, pw, 1, accent);
@@ -378,7 +432,7 @@ const uint32_t* menu_render(int* w, int* h) {
     if (help) text(px + 10, py + ph - 12, dim, help);
     for (int i = 0; i < n; i++)
       if (s_items[s_page][i].onResume) {
-        text(px + 10, py + ph - 24, accent, "* Takes effect when you close the menu (game is paused)");
+        text(px + 10, py + ph - 24, accent, "* Takes effect when the menu is closed (game paused)");
         break;
       }
   }

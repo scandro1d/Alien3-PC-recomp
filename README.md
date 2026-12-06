@@ -1,4 +1,4 @@
-# Alien 3 Recomp (v0.1)
+# Alien 3 Recomp (v1.0)
 
 An unofficial PC port of the SNES game **Alien 3 (USA)**, made by static recompilation: the
 game's 65816 code is translated to C and compiled into a native Windows program. The SNES
@@ -80,9 +80,19 @@ The settings menu pauses the game and holds every option, plus save/load state,
 In the menu: arrows / D-pad to move, Enter / A to select, Left/Right to change a value,
 Esc / Backspace / B to go back. The Menu hotkey can be rebound under *Hotkeys*; F2 and Esc
 always work. Settings are saved to `alien3.ini` next to the exe. No setting needs a restart.
+Out of the box the game starts fullscreen, in 16:9 widescreen, with no CRT effect (*Screen
+effects* -> *Screen type*: Clean); delete `alien3.ini` to get back to these defaults.
 Settings marked **\*** change how the game itself runs or is drawn (widescreen, layers, sprite
 limit, CPU speed, ...); the game is paused while the menu is open, so they show as soon as
 you close it.
+The menu is drawn with the game's own 8x8 menu font and plays the game's menu "blip" (sound
+command `$64`, the one its options screens use) when you move or change an option. The font
+is read from your ROM at startup; nothing from the game is stored in the source. The sound is
+made by the game's own sound driver, on two scratch copies of the sound chip: one gets the
+command, the other doesn't, and only the voice the effect takes over is heard, so the music
+doesn't leak in. That needs the driver to be running, so it's rendered in the background once
+the game has started (after the intro logos) and saved as `menusound.bin` next to the exe;
+later starts have it from the first frame.
 
 ## How the recompilation works
 - `tools/recomp.py` walks the code from the reset/NMI/IRQ vectors (plus known entry points in
@@ -107,7 +117,10 @@ you close it.
   `--defaults` (first option) ignores `alien3.ini`. `--wav` records the audio next to the dumps,
   `--fastmusic=0/1` overrides the fast music loading setting. `--poke=FRAME@ADDR=VALUE,...`
   writes 16-bit values to work RAM (hex) before a frame, e.g. `--poke=1500@1616=0140` moves
-  the player down to force vertical scrolling.
+  the player down to force vertical scrolling. `--wsat=FRAME:MODE` switches widescreen during
+  the run. `--watchsfx` logs every sound-driver command the game sends (`<out>_sfx.txt`);
+  `--sfxwav=ID` renders that command the way the menu does and saves it as a WAV, `--sfxwav=all`
+  lists every command that makes a sound from the final state.
   `--menu=Up,Return,Pad:a,...` opens the settings menu, replays those keys / gamepad buttons
   and saves the menu image after each step.
 

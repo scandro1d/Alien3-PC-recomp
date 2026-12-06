@@ -44,7 +44,7 @@ Copy-Item (Join-Path $root "README.md") $stage
 
 # safety net: nothing ROM-derived may be packed
 $bad = Get-ChildItem $stage -Recurse -File | Where-Object {
-    $_.Extension -in ".sfc", ".smc", ".state", ".bmp", ".vram", ".ini", ".wav" -or
+    $_.Extension -in ".sfc", ".smc", ".state", ".bmp", ".vram", ".ini", ".wav", ".bin" -or
     $_.Name -in "rom_path.txt", "entries_found.txt" -or $_.Name -like "a3_gen_*" -or $_.Name -eq "a3_table.c"
 }
 if ($bad) { throw "ROM-derived files found: $($bad.FullName -join ', ')" }

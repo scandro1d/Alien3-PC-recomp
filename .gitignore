@@ -7,6 +7,7 @@ rom_path.txt
 # runtime files
 alien3.ini
 alien3.state
+menusound.bin
 entries_found.txt
 shader_errors.txt
 screenshots/
