@@ -1,4 +1,4 @@
-# Alien 3 Recomp (v1.0)
+# Alien 3 Recomp (v1.1)
 
 An unofficial PC port of the SNES game **Alien 3 (USA)**, made by static recompilation: the
 game's 65816 code is translated to C and compiled into a native Windows program. The SNES
@@ -13,6 +13,9 @@ graphics (PPU), DMA and sound (SPC700 + DSP) chips are provided by an enhanced c
 - **Widescreen** 16:10 / 16:9: renders extra level and enemies to the sides, per-layer control. The
   game's edge-darkening overlay is stretched to the real screen edges (or can be turned off).
   Title, menu and other static screens keep black sides instead of repeating their logos/text
+  (the intro cards are centred, not stretched); the starfield behind the title screen and the
+  intro movie is continued into the sides, and the ship fly-by shows the ship across the full
+  width; the painted stills (cryo bay) are 4:3 art and keep black sides
 - **Fast music loading** (Audio menu, on by default): the game goes silent while it uploads
   each new song to the sound chip (the pause on the "Get Ready" screen). The sound chip runs
   8x faster during those uploads, which cuts the silence roughly in half. The music itself is
@@ -29,6 +32,9 @@ graphics (PPU), DMA and sound (SPC700 + DSP) chips are provided by an enhanced c
 - Keyboard + any SDL-supported gamepad (Xbox, PlayStation, Switch Pro...), all rebindable in game,
   two keys per button, analog stick as D-pad
 - Save states (F5 / F7), screenshots (F12), fast forward (hold Tab)
+- **Extras**: the box, the cartridge and the manual in 3D (*Settings > Extras > View box /
+  View cartridge / View manual*). Turn them around, zoom in, leaf through all 36 pages of the
+  manual
 
 ## Building
 You need:
@@ -46,7 +52,8 @@ You need:
 3. Click **Build**. The first build takes a few minutes; progress and the full log are shown
    (also saved to `builder_log.txt`). At the end, click **Play**.
 
-The output folder gets `Alien3.exe`, `SDL2.dll` and an `alien3.ini` that points at your ROM.
+The output folder gets `Alien3.exe`, `SDL2.dll`, the `extras\` folder (pictures and model for
+the 3D viewer) and an `alien3.ini` that points at your ROM.
 While you play, the game notes any code it had to interpret in `entries_found.txt`; building
 again picks those up and recompiles them too.
 
@@ -75,6 +82,8 @@ file picker on first start.
 | Fast forward | hold Tab | |
 | Screenshot | F12 (saved to `screenshots\`) | |
 
+For the first 7 seconds after start a notice at the bottom shows how to open the settings menu
+(F2 on the keyboard, L3 + R3 on a controller); it goes away early once the menu is opened.
 The settings menu pauses the game and holds every option, plus save/load state,
 **Restart game** (a full power cycle) and **Close game**; both ask for confirmation first.
 In the menu: arrows / D-pad to move, Enter / A to select, Left/Right to change a value,
@@ -93,6 +102,29 @@ command, the other doesn't, and only the voice the effect takes over is heard, s
 doesn't leak in. That needs the driver to be running, so it's rendered in the background once
 the game has started (after the intro logos) and saved as `menusound.bin` next to the exe;
 later starts have it from the first frame.
+
+### The 3D viewer (Extras)
+| Action | Mouse | Keyboard | Gamepad |
+|---|---|---|---|
+| Rotate | left-drag | arrow keys (Up / Down in the manual) | right stick |
+| Pan | right-drag | | left stick |
+| Zoom | wheel | + / - | triggers, D-pad Up / Down |
+| Turn a page (manual) | click the left / right half | Left / Right, Page Up / Down, Space | LB / RB, D-pad Left / Right, A |
+| Reset the view | | R or Home | Y |
+| Show / hide the controls table | click *Controls* | C | X |
+| Back to the menu | | Esc, F2 or Backspace | B, Start, L3 + R3 |
+
+The game is paused while a viewer is open. Its files are in `extras\` next to the exe (or the
+source tree's `extras\` when run from `build\Release`). `tools\prepare_extras.py` makes them from
+`box art\`: the six box faces from `box art\upscale\` (the right side and the top are scanned
+upside down and are turned), the manual's 36 page scans taken as they are from
+`box art\manual.pdf`, and the cartridge from the `.blend` in `box art\cartridge\`. The .blend is
+read directly (no Blender needed): `tools\blendfile.py` parses it, the mesh is triangulated with
+smooth normals and tangents (`cart.mesh`), its packed colour / normal / occlusion-roughness
+textures are extracted, and `box art\cartridge\label.png` replaces the model's placeholder label.
+It needs Python 3.14+ (the .blend is zstd-compressed), Pillow, numpy and pypdf. The viewer
+decodes the JPEGs with Windows' WIC and draws with OpenGL (multisampled, depth-tested,
+normal-mapped); the text on top uses the game's font.
 
 ## How the recompilation works
 - `tools/recomp.py` walks the code from the reset/NMI/IRQ vectors (plus known entry points in
@@ -123,6 +155,8 @@ later starts have it from the first frame.
   lists every command that makes a sound from the final state.
   `--menu=Up,Return,Pad:a,...` opens the settings menu, replays those keys / gamepad buttons
   and saves the menu image after each step.
+  `--view=box|cart|manual[:LEAVESx100][@yaw,pitch,zoom][#]` renders the 3D viewer to
+  `<out>_view.bmp` (`--viewsize=WxH`, default 1600x900; `#` opens the controls table).
 
 ## Known limitations
 - **Widescreen.** Level tile streaming, sprite drawing and the game's object range checks
@@ -142,6 +176,15 @@ later starts have it from the first frame.
   sideways is left out of the side areas when its map is one screen wide, or when no level is
   being played (a level counts as "on" from the first frame its tile streaming runs until the
   next screen fade).
+- **Starfields.** The title and space-cutscene stars are a grid of 32x32 sprites covering the
+  256-px screen. When at least 40 such sprites are on screen outside a level, the mostly-empty
+  ones (stars, not the planet or ship) are also drawn one screen to the left and right, which
+  fills the side areas (`objGridWrap` in `tools/patch_lakesnes.py`, detection in `src/rt.c`).
+- **Intro movie.** It streams its pictures with the level code, but its camera limits
+  (`$11A6`/`$11A8`) stay 0, so it is treated as a non-level screen (no room clipping). Its ship
+  is longer than the 512-px map, so map columns ahead of the scroll can still hold old tiles: the
+  PPU tracks per map column whether it was rewritten since it last left the screen, and leaves
+  stale columns out of the side areas.
 - **Music.** The title screen is silent until Start is pressed, and each level's music starts
   after the upload that follows "Get Ready". This is the original game's behaviour;
   *Fast music loading* only shortens it.
@@ -153,6 +196,8 @@ later starts have it from the first frame.
 ```
 tools/recomp.py           65816 -> C static recompiler
 tools/patch_lakesnes.py   applies the widescreen / sprite-limit / output changes to src/snes
+tools/prepare_extras.py   stages extras/ (box, manual, cartridge model) from box art/
+extras/                   the 3D viewer's pictures and cartridge model
 src/                      runtime, frontend (main, video, menu, config, input), self-test
 src/snes/                 LakeSnes (MIT, see LICENSE-LakeSnes.txt) with the patches applied
 third_party/              SDL2 (zlib license), pristine LakeSnes checkout

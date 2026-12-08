@@ -57,6 +57,8 @@ echo [6/6] Copying the game to "%OUT%"
 if not exist "%OUT%" mkdir "%OUT%" || (echo ERROR: Could not create "%OUT%". & exit /b 1)
 copy /y "%BUILD%\Alien3.exe" "%OUT%\" >nul || (echo ERROR: Could not copy Alien3.exe to "%OUT%". Is the game still running? & exit /b 1)
 copy /y "%BUILD%\SDL2.dll" "%OUT%\" >nul || (echo ERROR: Could not copy SDL2.dll. & exit /b 1)
+rem the box, cartridge and manual for Settings > Extras
+if exist "extras\box_front.jpg" xcopy /e /i /y /q "extras" "%OUT%\extras" >nul
 rem remember the ROM so the game finds it on first start
 if not exist "%OUT%\alien3.ini" (
   for %%r in ("%ROM%") do (>"%OUT%\alien3.ini" echo [game]& >>"%OUT%\alien3.ini" echo rom = %%~fr)

@@ -67,3 +67,9 @@ bool pad_menu_combo(void) {
   }
   return false;
 }
+
+SDL_GameController* pad_first(void) {
+  for (int i = 0; i < MAX_PADS; i++)
+    if (s_pads[i]) return s_pads[i];
+  return NULL;
+}

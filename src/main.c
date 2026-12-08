@@ -14,6 +14,7 @@
 #include "video.h"
 #include "menu.h"
 #include "input_map.h"
+#include "viewer.h"
 #include "snes/ppu.h"
 #include "snes/apu.h"
 #include "snes/spc.h"
@@ -674,6 +675,19 @@ static int run_test(int argc, char** argv) {
                 fwrite(g_snes->ppu->oam, 2, 0x100, vf); fwrite(g_snes->ppu->highOam, 1, 0x20, vf);
                 uint16_t oa[3] = {g_snes->ppu->objTileAdr1, g_snes->ppu->objTileAdr2, g_snes->ppu->objSize};
                 fwrite(oa, 2, 3, vf); fclose(vf); }
+      // background layer state (scroll, map size and address, main/sub screen, windowing)
+      if (log) {
+        Ppu* pp = g_snes->ppu;
+        fprintf(log, "frame %d: mode %d inLevel %d grid %d", f, pp->mode, g_ppuEnh.inLevel, g_ppuEnh.objGridWrap);
+        for (int l = 0; l < 4; l++)
+          fprintf(log, " | bg%d %c%c%c scroll %d,%d map %04X %s%s", l + 1, pp->layer[l].mainScreenEnabled ? 'M' : '-',
+                  pp->layer[l].subScreenEnabled ? 'S' : '-', pp->layer[l].mainScreenWindowed ? 'W' : '-',
+                  pp->bgLayer[l].hScroll, pp->bgLayer[l].vScroll, pp->bgLayer[l].tilemapAdr,
+                  pp->bgLayer[l].tilemapWider ? "W" : "", pp->bgLayer[l].tilemapHigher ? "H" : "");
+        fprintf(log, " | obj %c%c%c%c", pp->layer[4].mainScreenEnabled ? 'M' : '-', pp->layer[4].subScreenEnabled ? 'S' : '-',
+                pp->layer[4].mainScreenWindowed ? 'W' : '-', pp->forcedBlank ? 'B' : '-');
+        fputc(10, log);
+      }
       // sprites in the widescreen extension (OAM X is 9 bits; Y 224+ is hidden)
       int inLeft = 0, inRight = 0, onScreen = 0;
       for (int sp = 0; sp < 128; sp++) {
@@ -746,10 +760,43 @@ static int run_test(int argc, char** argv) {
     free(px);
     break;
   }
+  // --view=SPEC: render the 3D viewer (box|cart|manual[:ARG][@yaw,pitch,zoom][#]) into
+  // <prefix>_view.bmp at --viewsize=WxH (default 1600x900) with a hidden OpenGL window
+  for (int i = 1; i < argc; i++) {
+    if (strncmp(argv[i], "--view=", 7)) continue;
+    int vw = 1600, vh = 900;
+    for (int j = 1; j < argc; j++) sscanf(argv[j], "--viewsize=%dx%d", &vw, &vh);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_Window* w = SDL_CreateWindow("test", 0, 0, 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    SDL_GLContext ctx = w ? SDL_GL_CreateContext(w) : NULL;
+    if (!ctx || !video_init(w)) { if (log) fprintf(log, "GL init failed: %s%c", SDL_GetError(), 10); break; }
+    viewer_init(NULL, s_base);
+    if (!viewer_debug_open(argv[i] + 7)) { if (log) fprintf(log, "bad --view spec%c", 10); break; }
+    char p2[1200];
+    snprintf(p2, sizeof(p2), "%s_view.bmp", out);
+    double ms = 0;
+    bool ok = viewer_render_to_bmp(vw, vh, p2, &ms);
+    if (log) fprintf(log, "view %s: %s, first frame (with loading) %.0f ms%c", argv[i] + 7, ok ? "ok" : "GL error", ms, 10);
+    viewer_close();
+    break;
+  }
   // --menu=Key,Key,...: open the menu, replay key presses (SDL key names, or Pad:a style gamepad
   // buttons), save the menu canvas after each step and log the resulting action
   for (int i = 1; i < argc; i++) {
     if (strncmp(argv[i], "--menu=", 7)) continue;
+    // step "hint": the start-up "how to open the settings" notice, as the menu canvas shows it
+    if (!strcmp(argv[i] + 7, "hint")) {
+      menu_notice(7000, "Press F2 or L3 + R3 for settings");
+      int w, h;
+      const uint32_t* cv = menu_render(&w, &h);
+      char p2[1200];
+      snprintf(p2, sizeof(p2), "%s_hint.bmp", out);
+      SDL_Surface* s = cv ? SDL_CreateRGBSurfaceWithFormatFrom((void*)cv, w, h, 32, w * 4, SDL_PIXELFORMAT_ABGR8888) : NULL;
+      if (s) { SDL_SaveBMP(s, p2); SDL_FreeSurface(s); }
+      break;
+    }
     s_menuSndLog = log;
     menu_open();
     const char* p = argv[i] + 7;
@@ -891,6 +938,8 @@ int main(int argc, char** argv) {
   want.samples = 512;
   s_audio = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
   if (s_audio) SDL_PauseAudioDevice(s_audio, 0);
+  viewer_init(s_win, s_base);
+  menu_notice(7000, "Press F2 or L3 + R3 for settings");
 
   int appliedFs = g_set.fullscreen, appliedVsync = g_set.vsync, appliedScale = g_set.windowScale;
   int appliedWs = g_set.widescreen, appliedAspect = g_set.aspect;
@@ -909,6 +958,12 @@ int main(int argc, char** argv) {
     while (SDL_PollEvent(&e)) {
       pad_handle_event(&e);
       if (e.type == SDL_QUIT) running = false;
+      if (viewer_active()) {   // the 3D viewer takes the keyboard, mouse and controller
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT))
+          g_set.fullscreen ^= 1;
+        else viewer_event(&e);
+        continue;
+      }
       if (e.type == SDL_KEYDOWN && !e.key.repeat) {
         SDL_Scancode sc = e.key.keysym.scancode;
         if ((sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) || (sc == g_set.hotkey[HK_FULLSCREEN] && !menu_is_open())) {
@@ -930,10 +985,12 @@ int main(int argc, char** argv) {
       if (menu_is_open()) menu_handle_event(&e);
     }
     bool combo = pad_menu_combo();
-    if (combo && !comboHeld) { if (menu_is_open()) menu_close(); else menu_open(); }
+    if (combo && !comboHeld) { if (viewer_active()) viewer_close(); else if (menu_is_open()) menu_close(); else menu_open(); }
     comboHeld = combo;
+    if (viewer_take_closed()) menu_open_extras();   // back from a viewer: to the Extras page
 
-    switch (menu_take_action()) {
+    int act = menu_take_action();
+    switch (act) {
       case MA_SAVE: save_state(); break;
       case MA_LOAD: load_state(); break;
       case MA_RESET:
@@ -944,6 +1001,12 @@ int main(int argc, char** argv) {
         break;
       case MA_QUIT: running = false; break;
       case MA_CLOSED: settings_save(iniPath); break;
+      case MA_VIEW_BOX: case MA_VIEW_CART: case MA_VIEW_MANUAL: {
+        int kind = act == MA_VIEW_BOX ? VIEW_BOX : act == MA_VIEW_CART ? VIEW_CART : VIEW_MANUAL;
+        if (viewer_available(kind)) viewer_open(kind);
+        else { menu_open_extras(); menu_toast("Pictures not found (extras folder)"); }
+        break;
+      }
       default: break;
     }
 
@@ -971,8 +1034,8 @@ int main(int argc, char** argv) {
     double dt = (now - last) / freq;
     last = now;
     const Uint8* ks = SDL_GetKeyboardState(NULL);
-    bool fast = !menu_is_open() && g_set.hotkey[HK_FAST] >= 0 && ks[g_set.hotkey[HK_FAST]];
-    bool paused = menu_is_open();
+    bool paused = menu_is_open() || viewer_active();
+    bool fast = !paused && g_set.hotkey[HK_FAST] >= 0 && ks[g_set.hotkey[HK_FAST]];
     int framesRun = 0;
     if (!paused) {
       if (lockN) {
@@ -1009,11 +1072,18 @@ int main(int argc, char** argv) {
 
     int dw, dh;
     SDL_GL_GetDrawableSize(s_win, &dw, &dh);
-    int ow = 0, oh = 0;
-    const uint32_t* ov = menu_render(&ow, &oh);
-    video_draw(dw, dh, !showImage, ov, ow, oh);
-    SDL_GL_SwapWindow(s_win);
-    if (!g_set.vsync || paused) SDL_Delay(paused ? 8 : 1);
+    if (viewer_active()) {
+      viewer_update(dt, pad_first());
+      viewer_render(dw, dh);
+      SDL_GL_SwapWindow(s_win);
+      if (!g_set.vsync) SDL_Delay(1);
+    } else {
+      int ow = 0, oh = 0;
+      const uint32_t* ov = menu_render(&ow, &oh);
+      video_draw(dw, dh, !showImage, ov, ow, oh);
+      SDL_GL_SwapWindow(s_win);
+      if (!g_set.vsync || paused) SDL_Delay(paused ? 8 : 1);
+    }
 
     if (SDL_GetTicks() - lastEntriesFlush > 5000) { rt_flush_entries(); lastEntriesFlush = SDL_GetTicks(); }
   }

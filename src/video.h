@@ -11,6 +11,7 @@ void video_shutdown(void);
 void video_upload_frame(const uint32_t* fb, int stride, int x0, int w, int h);
 // draws the current frame (or black when `black`), then the optional RGBA overlay canvas
 void video_draw(int winW, int winH, bool black, const uint32_t* overlay, int ow, int oh);
+void video_draw_overlay(int winW, int winH, const uint32_t* overlay, int ow, int oh);
 VideoRect video_game_rect(int winW, int winH, int srcW, int srcH);
 int video_ext_for_mode(int wsMode, int aspectMode);
 bool video_render_offscreen(int w, int h, uint32_t* out);

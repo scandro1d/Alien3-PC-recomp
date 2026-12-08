@@ -178,6 +178,46 @@ void rt_run_frame(void) {
   blankRun = s->ppu->forcedBlank ? blankRun + 1 : 0;
   if (g_wsLevelAge == 0) g_ppuEnh.inLevel = true;
   else if (blankRun >= 4) g_ppuEnh.inLevel = false;
+  // The intro movie streams its pictures with the level code too, but it has no camera limits
+  // ($11A6/$11A8 stay 0): treat it as a non-level screen, so it gets no room clipping and its
+  // scrolling layers and starfield extend into the side areas.
+  if (!(g_wram[0x11A6] | g_wram[0x11A7] | g_wram[0x11A8] | g_wram[0x11A9])) g_ppuEnh.inLevel = false;
+  // The title screen and the space cutscenes draw their starfield as a grid of 32x32 sprites
+  // covering exactly the 256-px screen. Detect that grid so the PPU can repeat it into the
+  // widescreen side columns (true widescreen instead of black bars).
+  {
+    int grid = 0;
+    if (!g_ppuEnh.inLevel && g_wsMargin) {
+      const uint8_t *oam = (const uint8_t *)s->ppu->oam;
+      for (int i = 0; i < 128; i++) {
+        int hi = (s->ppu->highOam[i >> 2] >> ((i & 3) * 2)) & 3;
+        int x = oam[i * 4] | ((hi & 1) << 8), y = oam[i * 4 + 1];
+        if ((hi & 2) && x < 256 && !(x & 31) && !(y & 31) && y < 224) grid++;
+      }
+    }
+    g_ppuEnh.objGridWrap = grid >= 40;
+    // Only the star tiles repeat: a sprite with few set pixels. Dense ones (the planet, the
+    // ship) stay where they are, so nothing recognisable is duplicated at the screen edges.
+    memset(g_ppuEnh.objGridSparse, 0, sizeof(g_ppuEnh.objGridSparse));
+    if (g_ppuEnh.objGridWrap) {
+      const uint16_t *vram = s->ppu->vram;
+      for (int i = 0; i < 128; i++) {
+        uint16_t attr = s->ppu->oam[i * 2 + 1];
+        int tile = attr & 0xff, set = 0;
+        uint16_t adr = (attr & 0x100) ? s->ppu->objTileAdr2 : s->ppu->objTileAdr1;
+        for (int r = 0; r < 4; r++)
+          for (int c = 0; c < 4; c++) {
+            int t = ((((tile >> 4) + r) << 4) | (((tile & 15) + c) & 15)) & 0xff;
+            for (int w = 0; w < 8; w++) {
+              uint16_t p1 = vram[(adr + t * 16 + w) & 0x7fff], p2 = vram[(adr + t * 16 + 8 + w) & 0x7fff];
+              uint8_t m = (uint8_t)(p1 | (p1 >> 8) | p2 | (p2 >> 8));
+              while (m) { set++; m &= m - 1; }
+            }
+          }
+        if (set < 96) g_ppuEnh.objGridSparse[i >> 3] |= 1 << (i & 7);
+      }
+    }
+  }
   // Room bounds for the widescreen side areas: the camera stays within 0..$11A6, so the room
   // spans BG1 world X 0..$11A6+256. Beyond that the tilemap holds unrelated tiles (the other
   // side of a door), which the PPU draws black.

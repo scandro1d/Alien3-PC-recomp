@@ -9,6 +9,10 @@
 #define CW 480
 #define CH 270
 static uint32_t s_canvas[CW * CH];
+#define HUD_MAXW 800    // the 3D viewer's text canvas: window-shaped, 270 px high
+static uint32_t s_hudCanvas[HUD_MAXW * CH];
+static uint32_t* s_cv = s_canvas;   // canvas being drawn: the menu's or the viewer's
+static int s_cw = CW;
 
 // 5x7 glyphs for ' '..'_' (lowercase is drawn as uppercase); bit 4 = leftmost column
 static const uint8_t kFont[64][7] = {
@@ -32,7 +36,7 @@ static inline uint32_t rgba(int r, int g, int b, int a) { return (uint32_t)(r | 
 static void fill(int x, int y, int w, int h, uint32_t c) {
   for (int j = y; j < y + h; j++) {
     if (j < 0 || j >= CH) continue;
-    for (int i = x; i < x + w; i++) if (i >= 0 && i < CW) s_canvas[j * CW + i] = c;
+    for (int i = x; i < x + w; i++) if (i >= 0 && i < s_cw) s_cv[j * s_cw + i] = c;
   }
 }
 
@@ -63,14 +67,15 @@ void menu_set_rom_font(const uint8_t* rom, uint32_t size) {
 }
 
 static inline void put(int px, int py, uint32_t c) {
-  if (px >= 0 && px < CW && py >= 0 && py < CH) s_canvas[py * CW + px] = c;
+  if (px >= 0 && px < s_cw && py >= 0 && py < CH) s_cv[py * s_cw + px] = c;
 }
 static uint32_t shade(uint32_t c, int num, int den, int add) {
   int r = (int)(c & 255) * num / den + add, g = (int)((c >> 8) & 255) * num / den + add, b = (int)((c >> 16) & 255) * num / den + add;
   return rgba(r > 255 ? 255 : r, g > 255 ? 255 : g, b > 255 ? 255 : b, (int)(c >> 24));
 }
 
-static int text(int x, int y, uint32_t c, const char* s) {
+// text at scale sc (1: 8x8 cells; 2 for titles)
+static int text_scaled(int x, int y, uint32_t c, const char* s, int sc) {
   uint32_t edge = shade(c, 1, 3, 0), hi = shade(c, 1, 2, 128);
   for (; *s; s++) {
     int ch = toupper((unsigned char)*s);
@@ -79,23 +84,29 @@ static int text(int x, int y, uint32_t c, const char* s) {
       for (int r = 0; r < 8; r++)
         for (int b = 0; b < 8; b++) {
           int v = s_romGlyph[ch - 32][r][b];
-          if (v) put(x + b, y + r, v == 1 ? c : v == 2 ? edge : hi);
+          if (v)
+            for (int yy = 0; yy < sc; yy++)
+              for (int xx = 0; xx < sc; xx++) put(x + b * sc + xx, y + r * sc + yy, v == 1 ? c : v == 2 ? edge : hi);
         }
     } else if (ch != ' ') {
       const uint8_t* g = kFont[ch - 32];
       for (int r = 0; r < 7; r++)
         for (int b = 0; b < 5; b++)
-          if (g[r] & (16 >> b)) {
-            put(x + 1 + b, y + r, c);
-            int sx = x + 2 + b, sy = y + r + 1;
-            if (sx < CW && sy < CH && (s_canvas[sy * CW + sx] >> 24) < 200) s_canvas[sy * CW + sx] = rgba(0, 0, 0, 220);
-          }
+          if (g[r] & (16 >> b))
+            for (int yy = 0; yy < sc; yy++)
+              for (int xx = 0; xx < sc; xx++) {
+                put(x + (1 + b) * sc + xx, y + r * sc + yy, c);
+                int sx = x + (2 + b) * sc + xx, sy = y + (r + 1) * sc + yy;
+                if (sx >= 0 && sx < s_cw && sy >= 0 && sy < CH && (s_cv[sy * s_cw + sx] >> 24) < 200) s_cv[sy * s_cw + sx] = rgba(0, 0, 0, 220);
+              }
     }
-    x += 8;
+    x += 8 * sc;
   }
   return x;
 }
+static int text(int x, int y, uint32_t c, const char* s) { return text_scaled(x, y, c, s, 1); }
 static int text_w(const char* s) { return (int)strlen(s) * 8; }
+static int text_w_scaled(const char* s, int sc) { return text_w(s) * sc; }
 
 // menu sounds: played by main.c with the game's own sound driver
 void (*g_menuSound)(int id);
@@ -105,7 +116,7 @@ static void sound(int id) { if (g_menuSound) g_menuSound(id); }
 
 // ------------------------------------------------------------------ menu model
 enum { IT_PAGE, IT_CHOICE, IT_INT, IT_BOOL, IT_ACTION, IT_CONFIRM, IT_KEY, IT_KEY2, IT_PAD, IT_HOTKEY, IT_BACK };
-enum { P_MAIN, P_DISPLAY, P_EFFECTS, P_COLOR, P_WIDE, P_AUDIO, P_KEYS, P_PAD, P_HOTKEYS, P_CONFIRM, P_COUNT };
+enum { P_MAIN, P_DISPLAY, P_EFFECTS, P_COLOR, P_WIDE, P_AUDIO, P_KEYS, P_PAD, P_HOTKEYS, P_EXTRAS, P_CONFIRM, P_COUNT };
 
 typedef struct Item {
   const char* label;
@@ -133,7 +144,7 @@ static const char* const kCpu[] = {"Original", "Fast (less slowdown)"};
 
 static const char* const kPageTitle[P_COUNT] = {
   "ALIEN 3 RECOMP", "DISPLAY", "SCREEN EFFECTS", "COLOUR", "WIDESCREEN & ENHANCEMENTS", "AUDIO",
-  "KEYBOARD", "GAMEPAD", "HOTKEYS", "ARE YOU SURE?"};
+  "KEYBOARD", "GAMEPAD", "HOTKEYS", "EXTRAS", "ARE YOU SURE?"};
 
 static Item s_items[P_COUNT][24];
 static int s_count[P_COUNT];
@@ -153,6 +164,7 @@ static void build(void) {
   add(P_MAIN, (Item){"Keyboard controls", IT_PAGE, 0, 0, 0, 0, 0, P_KEYS, NULL});
   add(P_MAIN, (Item){"Gamepad controls", IT_PAGE, 0, 0, 0, 0, 0, P_PAD, NULL});
   add(P_MAIN, (Item){"Hotkeys", IT_PAGE, 0, 0, 0, 0, 0, P_HOTKEYS, NULL});
+  add(P_MAIN, (Item){"Extras", IT_PAGE, 0, 0, 0, 0, 0, P_EXTRAS, "The box, the cartridge and the manual in 3D"});
   add(P_MAIN, (Item){"Save state", IT_ACTION, 0, 0, 0, 0, 0, MA_SAVE, NULL});
   add(P_MAIN, (Item){"Load state", IT_ACTION, 0, 0, 0, 0, 0, MA_LOAD, NULL});
   add(P_MAIN, (Item){"Restart game", IT_CONFIRM, 0, 0, 0, 0, 0, MA_RESET, "Power-cycle the console (unsaved progress is lost)"});
@@ -217,6 +229,9 @@ static void build(void) {
   for (int h = 0; h < HK_COUNT; h++)
     add(P_HOTKEYS, (Item){g_hotkeyNames[h], IT_HOTKEY, &s->hotkey[h], 0, 0, 0, 0, h,
                           "F2 / Esc always open the menu. Gamepad: L3+R3 or Guide"});
+  add(P_EXTRAS, (Item){"View box", IT_ACTION, 0, 0, 0, 0, 0, MA_VIEW_BOX, "Turn it around, zoom in on the artwork"});
+  add(P_EXTRAS, (Item){"View cartridge", IT_ACTION, 0, 0, 0, 0, 0, MA_VIEW_CART, "The Game Pak, in 3D"});
+  add(P_EXTRAS, (Item){"View manual", IT_ACTION, 0, 0, 0, 0, 0, MA_VIEW_MANUAL, "Leaf through the instruction booklet"});
   for (int p = 1; p < P_CONFIRM; p++) add(p, (Item){"Back", IT_BACK, 0, 0, 0, 0, 0, 0, NULL});
 }
 
@@ -236,7 +251,12 @@ bool menu_is_open(void) { return s_open; }
 bool menu_is_menu_key(SDL_Scancode sc) {
   return sc == SDL_SCANCODE_F2 || sc == SDL_SCANCODE_ESCAPE || (g_set.hotkey[HK_MENU] >= 0 && sc == g_set.hotkey[HK_MENU]);
 }
-void menu_open(void) { build(); s_open = true; s_page = P_MAIN; s_depth = 0; s_capture = 0; s_openCount++; }
+void menu_open(void) { build(); s_toast[0] = 0; s_open = true; s_page = P_MAIN; s_depth = 0; s_capture = 0; s_openCount++; }
+void menu_open_extras(void) {
+  menu_open();
+  s_stack[s_depth++] = P_MAIN;
+  s_page = P_EXTRAS;
+}
 void menu_toast(const char* fmt, ...);
 void menu_close(void) {
   s_open = false; s_capture = 0; s_action = MA_CLOSED;
@@ -250,6 +270,10 @@ void menu_toast(const char* fmt, ...) {
   vsnprintf(s_toast, sizeof(s_toast), fmt, ap);
   va_end(ap);
   s_toastUntil = SDL_GetTicks() + 2000;
+}
+void menu_notice(Uint32 ms, const char* text) {
+  snprintf(s_toast, sizeof(s_toast), "%s", text);
+  s_toastUntil = SDL_GetTicks() + ms;
 }
 void menu_set_status(const char* t) { snprintf(s_status, sizeof(s_status), "%s", t ? t : ""); }
 
@@ -312,7 +336,7 @@ static void nav(int dy, int dx, bool ok, bool back, bool del) {
   }
   if (ok) {
     // closing the menu stays silent: the game's own sound takes over at once
-    bool closes = it->type == IT_ACTION && it->arg != MA_QUIT;
+    bool closes = it->type == IT_ACTION && it->arg != MA_QUIT && it->arg < MA_VIEW_BOX;
     if (!closes) sound(it->type == IT_BOOL || it->type == IT_CHOICE ? MENU_SND_MOVE : MENU_SND_SELECT);
     activate(it);
   }
@@ -437,12 +461,76 @@ const uint32_t* menu_render(int* w, int* h) {
       }
   }
   if (toast) {
+    // a dark bar with a gold top edge (the same notice as the Pilotwings port)
     int tw = text_w(s_toast) + 12;
-    fill((CW - tw) / 2, CH - 30, tw, 14, rgba(0, 0, 0, 200));
-    text((CW - tw) / 2 + 6, CH - 27, rgba(240, 240, 200, 255), s_toast);
+    fill((CW - tw) / 2, CH - 24, tw, 12, rgba(6, 10, 28, 220));
+    fill((CW - tw) / 2, CH - 24, tw, 1, rgba(232, 176, 48, 255));
+    text((CW - tw) / 2 + 6, CH - 22, rgba(248, 248, 248, 255), s_toast);
   }
   if (s_status[0] && !s_open) text(4, 4, rgba(200, 255, 200, 255), s_status);
   *w = CW;
   *h = CH;
   return s_canvas;
+}
+
+// ------------------------------------------------------------------ 3D viewer text
+static void frame_box(int x, int y, int w, int h, uint32_t bg, uint32_t edge) {
+  fill(x, y, w, h, bg);
+  fill(x, y, w, 1, edge);
+  fill(x, y + h - 1, w, 1, edge);
+  fill(x, y, 1, h, edge);
+  fill(x + w - 1, y, 1, h, edge);
+}
+
+// same layout as the menu: the game's green letters on dark panels with a green edge
+const uint32_t* menu_render_viewer_hud(int winW, int winH, const ViewerHud* v, int* w, int* h, int btn[4]) {
+  int cw = winH > 0 ? (int)((double)CH * winW / winH + 0.5) : CW;
+  if (cw < CW) cw = CW;            // narrower windows: the canvas is fitted with bars
+  if (cw > HUD_MAXW) cw = HUD_MAXW;
+  s_cv = s_hudCanvas;
+  s_cw = cw;
+  memset(s_hudCanvas, 0, (size_t)cw * CH * 4);
+  const uint32_t green = rgba(120, 230, 120, 255), edge = rgba(40, 160, 80, 255);
+  const uint32_t white = rgba(235, 240, 235, 255), dim = rgba(170, 190, 175, 255);
+  const uint32_t panel = rgba(8, 14, 10, 215), hi = rgba(40, 120, 70, 235);
+  // title (2x) and the line under it
+  int tw = text_w_scaled(v->title, 2);
+  text_scaled((cw - tw) / 2, 8, green, v->title, 2);
+  if (v->sub && v->sub[0]) text((cw - text_w(v->sub)) / 2, 28, white, v->sub);
+  if (v->loading) {
+    const char* l = "Loading...";
+    text((cw - text_w(l)) / 2, CH / 2 - 4, white, l);
+  }
+  // the Controls button at the bottom
+  const char* bl = "Controls";
+  int bw = text_w(bl) + 16, bh = 14, bx = (cw - bw) / 2, by = CH - 20;
+  frame_box(bx, by, bw, bh, v->hover ? hi : panel, edge);
+  text(bx + 8, by + 3, v->hover ? white : dim, bl);
+  btn[0] = bx; btn[1] = by; btn[2] = bw; btn[3] = bh;
+  if (v->hint && !v->loading) text((cw - text_w(v->hint)) / 2, by - 14, white, v->hint);
+  // the table of controls, above the button
+  if (v->ctlOpen && v->nrows > 0) {
+    int colw[4] = {0}, gap = 12, lh = 11;
+    for (int r = 0; r < v->nrows; r++)
+      for (int c = 0; c < 4; c++)
+        if (v->rows[r][c] && text_w(v->rows[r][c]) > colw[c]) colw[c] = text_w(v->rows[r][c]);
+    int tbw = colw[0] + colw[1] + colw[2] + colw[3] + 3 * gap + 16;
+    int tbh = v->nrows * lh + 10;
+    int tx = (cw - tbw) / 2, ty = by - 6 - tbh;
+    frame_box(tx, ty, tbw, tbh, panel, edge);
+    for (int r = 0; r < v->nrows; r++) {
+      int x = tx + 8, y = ty + 6 + r * lh;
+      if (r == 1) fill(tx + 6, y - 2, tbw - 12, 1, rgba(40, 160, 80, 140));
+      for (int c = 0; c < 4; c++) {
+        const char* t = v->rows[r][c];
+        if (t && t[0]) text(x, y, r == 0 || c == 0 ? green : white, t);
+        x += colw[c] + gap;
+      }
+    }
+  }
+  s_cv = s_canvas;
+  s_cw = CW;
+  *w = cw;
+  *h = CH;
+  return s_hudCanvas;
 }

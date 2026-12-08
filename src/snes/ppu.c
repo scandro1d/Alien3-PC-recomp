@@ -61,7 +61,7 @@ static const int spriteSizes[8][2] = {
   {16, 64}, {32, 64}, {16, 32}, {16, 32}
 };
 
-PpuEnh g_ppuEnh = {0, {true, true, true, true}, true, false, OVL_STRETCH, true, 0, 0, 0};
+PpuEnh g_ppuEnh = {0, {true, true, true, true}, true, false, OVL_STRETCH, true, 0, 0, 0, false, {0}};
 uint32_t g_ppuFb[240 * PPU_FB_W];
 static inline int ppu_clampX(int x) { return x < 0 ? 0 : (x > 255 ? 255 : x); }
 // extra column outside the current room (beyond the camera limits): drawn black
@@ -72,6 +72,45 @@ static bool ppu_outsideRoom(Ppu* ppu, int x) {
   if(d >= 0x200) d -= 0x400;
   int wx = ref + d + x;
   return wx < g_ppuEnh.roomLeft || wx >= g_ppuEnh.roomRight;
+}
+// Outside a level, a map wider than the screen that scrolls sideways may hold, in the extra
+// columns ahead of the scroll, tiles the game has not rewritten since they went off the far
+// side (Alien 3: the ship in the intro is longer than its 512-px map). Per BG and map column:
+// was it written since it was last on screen, and how far has the layer scrolled since then.
+static uint8_t s_colFresh[4][64];
+static int s_colSeenAt[4][64], s_scrollCum[4];
+static uint16_t s_scrollPrev[4];
+static inline int ppu_mapCol(Ppu* ppu, int l, int mapX) {
+  return (mapX & (ppu->bgLayer[l].tilemapWider ? 511 : 255)) >> 3;
+}
+static void ppu_noteVramWrite(Ppu* ppu, uint16_t adr) {
+  adr &= 0x7fff;
+  for(int l = 0; l < 4; l++) {
+    BgLayer* bg = &ppu->bgLayer[l];
+    int d = adr - bg->tilemapAdr;
+    int size = 0x400 * (bg->tilemapWider ? 2 : 1) * (bg->tilemapHigher ? 2 : 1);
+    if(d < 0 || d >= size) continue;
+    s_colFresh[l][(d & 31) + (bg->tilemapWider && (d & 0x400) ? 32 : 0)] = 1;
+  }
+}
+static void ppu_noteFrameScroll(Ppu* ppu) {
+  for(int l = 0; l < 4; l++) {
+    int d = (ppu->bgLayer[l].hScroll - s_scrollPrev[l]) & 0x3ff;
+    if(d >= 0x200) d -= 0x400;
+    s_scrollCum[l] += d;
+    s_scrollPrev[l] = ppu->bgLayer[l].hScroll;
+    for(int x = 0; x < 264; x += 8) {
+      int c = ppu_mapCol(ppu, l, ppu->bgLayer[l].hScroll + (x > 255 ? 255 : x));
+      s_colFresh[l][c] = 0;
+      s_colSeenAt[l][c] = s_scrollCum[l];
+    }
+  }
+}
+static bool ppu_staleColumn(Ppu* ppu, int l, int sx) {
+  int c = ppu_mapCol(ppu, l, ppu->bgLayer[l].hScroll + sx);
+  if(s_colFresh[l][c]) return false;
+  int moved = s_scrollCum[l] - s_colSeenAt[l][c];
+  return moved > g_ppuEnh.ext + 8 || moved < -g_ppuEnh.ext - 8;
 }
 
 static void ppu_handlePixel(Ppu* ppu, int x, int y);
@@ -272,6 +311,7 @@ void ppu_handleFrameStart(Ppu* ppu) {
   ppu->rangeOver = false;
   ppu->timeOver = false;
   ppu->evenFrame = !ppu->evenFrame;
+  ppu_noteFrameScroll(ppu);
 }
 
 void ppu_runLine(Ppu* ppu, int line) {
@@ -402,6 +442,10 @@ static int ppu_getPixel(Ppu* ppu, int x, int y, bool sub, int* r, int* g, int* b
       if(layerActive && curLayer < 4 && ppu->mode != 7 &&
          (!ppu->bgLayer[curLayer].tilemapWider || !g_ppuEnh.inLevel) &&
          ppu->bgLayer[curLayer].hScroll == 0 && !(sub && !ppu->layer[curLayer].mainScreenEnabled)) {
+        layerActive = false;
+      }
+      if(layerActive && curLayer < 4 && ppu->mode != 7 && !g_ppuEnh.inLevel &&
+         ppu->bgLayer[curLayer].hScroll != 0 && ppu_staleColumn(ppu, curLayer, sx)) {
         layerActive = false;
       }
     }
@@ -683,6 +727,8 @@ static void ppu_evaluateSprites(Ppu* ppu, int line) {
       int tile = ppu->oam[index + 1] & 0xff;
       int palette = (ppu->oam[index + 1] & 0xe00) >> 9;
       bool hFlipped = ppu->oam[index + 1] & 0x4000;
+      bool gridSprite = g_ppuEnh.objGridWrap && spriteSize == 32 && x >= 0 && x < 256 && !(x & 31) && !(y & 31) &&
+        ((g_ppuEnh.objGridSparse[index >> 4] >> ((index >> 1) & 7)) & 1);
       if(ppu->oam[index + 1] & 0x8000) row = spriteSize - 1 - row;
       // fetch all tiles in x-range
       for(int col = 0; col < spriteSize; col += 8) {
@@ -711,6 +757,14 @@ static void ppu_evaluateSprites(Ppu* ppu, int line) {
             if(pixel > 0 && screenCol >= -ext && screenCol < 256 + ext) {
               ppu->objPixelBuffer[screenCol + PPU_MAX_EXT] = 0x80 + 16 * palette + pixel;
               ppu->objPriorityBuffer[screenCol + PPU_MAX_EXT] = (ppu->oam[index + 1] & 0x3000) >> 12;
+            }
+            // starfield grid: the copy one screen to the left / right, in the extra columns only
+            if(pixel > 0 && gridSprite) {
+              int c2 = screenCol < 128 ? screenCol + 256 : screenCol - 256;
+              if((c2 < 0 && c2 >= -ext) || (c2 >= 256 && c2 < 256 + ext)) {
+                ppu->objPixelBuffer[c2 + PPU_MAX_EXT] = 0x80 + 16 * palette + pixel;
+                ppu->objPriorityBuffer[c2 + PPU_MAX_EXT] = (ppu->oam[index + 1] & 0x3000) >> 12;
+              }
             }
           }
         }
@@ -988,12 +1042,14 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
       // TODO: vram access during rendering (also cgram and oam)
       uint16_t vramAdr = ppu_getVramRemap(ppu);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0xff00) | val;
+      ppu_noteVramWrite(ppu, vramAdr);
       if(!ppu->vramIncrementOnHigh) ppu->vramPointer += ppu->vramIncrement;
       break;
     }
     case 0x19: {
       uint16_t vramAdr = ppu_getVramRemap(ppu);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0x00ff) | (val << 8);
+      ppu_noteVramWrite(ppu, vramAdr);
       if(ppu->vramIncrementOnHigh) ppu->vramPointer += ppu->vramIncrement;
       break;
     }

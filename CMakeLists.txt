@@ -32,11 +32,11 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/src/main.c)
   target_compile_options(a3_gen PRIVATE ${GEN_FLAGS})
 
   add_executable(Alien3 WIN32
-    src/main.c src/rt.c src/config.c src/menu.c src/video.c src/input_map.c
+    src/main.c src/rt.c src/config.c src/menu.c src/video.c src/viewer.c src/input_map.c
     ${SNES_SRC} src/app.rc)
   target_include_directories(Alien3 PRIVATE src ${SDL2_DIR_ROOT}/include)
   target_link_libraries(Alien3 PRIVATE a3_gen
-    ${SDL2_DIR_ROOT}/lib/x64/SDL2.lib ${SDL2_DIR_ROOT}/lib/x64/SDL2main.lib opengl32 shell32 comdlg32)
+    ${SDL2_DIR_ROOT}/lib/x64/SDL2.lib ${SDL2_DIR_ROOT}/lib/x64/SDL2main.lib opengl32 shell32 comdlg32 ole32 windowscodecs uuid)
   add_custom_command(TARGET Alien3 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SDL2_DIR_ROOT}/lib/x64/SDL2.dll $<TARGET_FILE_DIR:Alien3>)
 endif()

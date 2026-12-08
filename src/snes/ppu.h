@@ -21,6 +21,9 @@ typedef struct PpuEnh {
                       // unscrolled maps of any width are treated as static screens
   int roomLeft, roomRight; // room bounds in BG1 world px; extra columns outside are black
   int roomRef;        // game's BG1 camera X, to extend the 10-bit scroll register (0/0 = off)
+  bool objGridWrap;   // the screen is a grid of 32x32 sprites (Alien 3's starfields): grid
+                      // sprites also draw 256 px to each side, continuing it into the extra columns
+  uint8_t objGridSparse[16]; // per OAM entry: the sprite is mostly empty (stars, not the planet)
 } PpuEnh;
 enum { OVL_STRETCH, OVL_OFF, OVL_REPEAT };
 extern PpuEnh g_ppuEnh;
